@@ -15,7 +15,9 @@ const {
   saveRoomAssignments,
   deleteAssignmentsSvc,
   moveAssignmentsToPlanSvc,
-  updateSessionGroupSvc
+  updateSessionGroupSvc,
+  getDeletedPlansSvc, 
+  restorePlanSvc
 } = require("../services/plan.js");
 
 const { generatePlan } = require("../services/excel.js");
@@ -971,13 +973,45 @@ async function getAssignmentsReport(req, res) {
       JOIN plans p          ON p.id  = a.plan_id
       JOIN session_groups sg ON sg.id = a.session_group_id
       JOIN supervisors s    ON s.id  = a.supervisor_id
-      WHERE p.status = 'accepted'
+            WHERE p.status = 'accepted' AND p.deleted_at IS NULL
       ORDER BY sg.date, sg.time_from, sg.period_label, s.name
     `);
 
     return res.json({ success: true, data: rows });
   } catch (err) {
     return handleError(res, err, "Error fetching assignments report");
+  }
+}
+
+async function getDeletedPlans(req, res) {
+  try {
+    const plans = await getDeletedPlansSvc();
+    return res.json({ success: true, data: plans });
+  } catch (err) {
+    return handleError(res, err, "Error fetching deleted plans");
+  }
+}
+
+async function restorePlan(req, res) {
+  try {
+    const { planId } = req.params;
+
+    if (!planId) {
+      return res.status(400).json({ success: false, error: "معرف الخطة مطلوب." });
+    }
+
+    const restored = await restorePlanSvc(planId);
+
+    return res.json({
+      success: true,
+      message: "تم استرجاع الخطة بنجاح.",
+      data: restored,
+    });
+  } catch (err) {
+    if (err.status === 404) {
+      return res.status(404).json({ success: false, error: err.message });
+    }
+    return handleError(res, err, "Error restoring plan");
   }
 }
 // =====================================================
@@ -1003,5 +1037,7 @@ module.exports = {
   deleteAssignments,
   moveAssignmentsToPlan,
   updateSessionGroup,
-  getAssignmentsReport
+  getAssignmentsReport,
+  getDeletedPlans,
+  restorePlan
 };

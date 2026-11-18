@@ -1153,6 +1153,7 @@ async function getAllPlans() {
       ) AS assignment_count
 
     FROM plans p
+    WHERE p.deleted_at IS NULL
 
     ORDER BY
       p.created_at DESC,
@@ -1209,76 +1210,57 @@ async function saveAssignments(planId, assignments = []) {
 // =====================================================
 
 async function deletePlanSvc(planId) {
-  const client = await pool.connect();
+  const { rows } = await pool.query(
+    `UPDATE plans SET deleted_at = NOW()
+     WHERE id = $1 AND deleted_at IS NULL
+     RETURNING id, deleted_at`,
+    [planId],
+  );
 
-  try {
-    await client.query("BEGIN");
-
-    // التأكد أن الخطة موجودة
-    const planResult = await client.query(
-      `
-      SELECT id
-      FROM plans
-      WHERE id = $1
-      FOR UPDATE
-      `,
-      [planId],
-    );
-
-    if (planResult.rowCount === 0) {
-      const error = new Error("الخطة غير موجودة.");
-      error.status = 404;
-      throw error;
-    }
-
-    // حذف التعيينات الخاصة بالخطة
-    await client.query(
-      `
-      DELETE FROM assignments
-      WHERE plan_id = $1
-      `,
-      [planId],
-    );
-
-    // حذف المشرفين المناوبين للخطة
-    await client.query(
-      `
-      DELETE FROM duty_pool
-      WHERE plan_window_id = $1
-      `,
-      [planId],
-    );
-
-    // حذف الـ affinities الخاصة بالخطة
-    await client.query(
-      `
-      DELETE FROM affinities
-      WHERE plan_id = $1
-      `,
-      [planId],
-    );
-    await client.query(`DELETE FROM room_assignments WHERE plan_id = $1`, [
-      planId,
-    ]);
-
-    const deletedResult = await client.query(
-      `
-      DELETE FROM plans
-      WHERE id = $1
-      RETURNING id
-      `,
-      [planId],
-    );
-
-    await client.query("COMMIT");
-
-    return deletedResult.rows[0];
-  } catch (error) {
-    await client.query("ROLLBACK");
+  if (!rows.length) {
+    const error = new Error("الخطة غير موجودة.");
+    error.status = 404;
     throw error;
-  } finally {
-    client.release();
   }
+
+  return rows[0];
+}
+
+async function getDeletedPlansSvc() {
+  const result = await pool.query(`
+    SELECT
+      p.id, p.name, p.excel_batch_id, p.date_from, p.date_to,
+      p.category, p.status, p.created_at, p.deleted_at,
+      (
+        SELECT COUNT(DISTINCT a.supervisor_id)
+        FROM assignments a WHERE a.plan_id = p.id
+      ) AS supervisor_count,
+      (
+        SELECT COUNT(*) FROM assignments a WHERE a.plan_id = p.id
+      ) AS assignment_count
+    FROM plans p
+    WHERE p.deleted_at IS NOT NULL
+    ORDER BY p.deleted_at DESC, p.id DESC
+  `);
+
+  return result.rows;
+}
+
+async function restorePlanSvc(planId) {
+  const { rows } = await pool.query(
+    `UPDATE plans SET deleted_at = NULL
+     WHERE id = $1 AND deleted_at IS NOT NULL
+     RETURNING id, name, status`,
+    [planId],
+  );
+
+  if (!rows.length) {
+    const error = new Error("الخطة غير موجودة ضمن المحذوفات.");
+    error.status = 404;
+    throw error;
+  }
+
+  return rows[0];
 }
 
 // =====================================================
@@ -1298,7 +1280,7 @@ async function getAcceptedSupervisorStatsSvc() {
       FROM assignments a
       JOIN plans p ON p.id = a.plan_id
       JOIN session_groups sg ON sg.id = a.session_group_id
-      WHERE p.status = 'accepted'
+            WHERE p.status = 'accepted' AND p.deleted_at IS NULL
       GROUP BY a.supervisor_id, a.plan_id, p.date_from, p.date_to, p.category
     )
     SELECT
@@ -1706,4 +1688,7 @@ updateSessionGroupSvc,
 
    deleteAssignmentsSvc,
   moveAssignmentsToPlanSvc,
+
+    getDeletedPlansSvc,
+  restorePlanSvc,
 };

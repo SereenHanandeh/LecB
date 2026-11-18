@@ -11,6 +11,9 @@ planRouter.get("/accepted-supervisor-stats", Plan.getAcceptedSupervisorStats);
 planRouter.get("/assignments-report", Plan.getAssignmentsReport); 
 planRouter.post("/", Plan.createPlan);
 
+planRouter.get("/deleted", Plan.getDeletedPlans);
+planRouter.post("/:planId/restore", Plan.restorePlan);
+
 planRouter.post("/:planId/duty-pool", Plan.setDutyPool);
 
 planRouter.post("/:planId/preassign", Plan.addPreassignments);
