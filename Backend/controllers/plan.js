@@ -76,13 +76,12 @@ async function createPlan(req, res) {
     // ==============================
     // Required fields
     // ==============================
-
-    if (!name || !excelBatchId || !dateFrom || !dateTo) {
-      return res.status(400).json({
-        success: false,
-        error: "name, excelBatchId, dateFrom and dateTo are required",
-      });
-    }
+if (!excelBatchId || !dateFrom || !dateTo) {
+  return res.status(400).json({
+    success: false,
+    error: "excelBatchId, dateFrom and dateTo are required",
+  });
+}
 
     // ==============================
     // Validate category

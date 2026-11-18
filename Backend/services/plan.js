@@ -2,32 +2,57 @@ const pool = require("../models/db");
 
 
 const { getActiveRoomNumbers } = require("./room.js");
+
+function formatPlanDate(value) {
+  const m = String(value ?? "").match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) return `${m[3]}/${m[2]}/${m[1]}`;
+
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return String(value);
+
+  return `${String(d.getDate()).padStart(2, "0")}/${String(
+    d.getMonth() + 1,
+  ).padStart(2, "0")}/${d.getFullYear()}`;
+}
+
+// "20/11/2026 دبلوم" ثم "20/11/2026 دبلوم 2" ثم "... 3"
+async function buildUniquePlanName(dateFrom, dateTo, category) {
+  const from = formatPlanDate(dateFrom);
+  const to = formatPlanDate(dateTo);
+
+  const dateLabel = from === to ? from : `${from} - ${to}`;
+  const base = `${dateLabel} ${category}`;
+
+  // نعدّ كل الخطط بما فيها المحذوفة، حتى لا يتكرر الاسم عند الاسترجاع
+  const { rows } = await pool.query(
+    `SELECT name FROM plans WHERE name LIKE $1`,
+    [`${base}%`],
+  );
+
+  const escaped = base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`^${escaped}(?: (\\d+))?$`);
+
+  let max = 0;
+
+  rows.forEach((r) => {
+    const m = re.exec(r.name || "");
+    if (m) max = Math.max(max, m[1] ? Number(m[1]) : 1);
+  });
+
+  return max === 0 ? base : `${base} ${max + 1}`;
+}
 // =====================================================
 // إنشاء خطة جديدة
 // =====================================================
 
-async function createPlanRow({
-  name,
-  excelBatchId,
-  dateFrom,
-  dateTo,
-  category,
-  roomConfig = null,
-}) {
+async function createPlanRow({ name, excelBatchId, dateFrom, dateTo, category, roomConfig = null }) {
+  const finalName = await buildUniquePlanName(dateFrom, dateTo, category);
+
   const result = await pool.query(
-    `
-    INSERT INTO plans (name, excel_batch_id, date_from, date_to, category, room_config)
-    VALUES ($1, $2, $3, $4, $5, $6::jsonb)
-    RETURNING *
-    `,
-    [
-      name,
-      excelBatchId,
-      dateFrom,
-      dateTo,
-      category,
-      roomConfig ? JSON.stringify(roomConfig) : null,
-    ],
+    `INSERT INTO plans (name, excel_batch_id, date_from, date_to, category, room_config)
+     VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+     RETURNING *`,
+    [finalName, excelBatchId, dateFrom, dateTo, category, roomConfig ? JSON.stringify(roomConfig) : null],
   );
 
   return result.rows[0];
@@ -1362,15 +1387,16 @@ async function moveAssignmentsToPlanSvc(fromPlanId, targetPlanId, sessionGroupId
     throw err;
   }
 
-  const targetCheck = await pool.query(`SELECT id FROM plans WHERE id = $1`, [
-    targetPlanId,
-  ]);
+  const targetCheck = await pool.query(
+  `SELECT id FROM plans WHERE id = $1 AND status = 'accepted' AND deleted_at IS NULL`,
+  [targetPlanId],
+);
 
-  if (!targetCheck.rowCount) {
-    const err = new Error("الخطة الهدف غير موجودة.");
-    err.status = 404;
-    throw err;
-  }
+if (!targetCheck.rowCount) {
+  const err = new Error("الخطة الهدف غير موجودة أو غير مقبولة.");
+  err.status = 404;
+  throw err;
+}
 
   const client = await pool.connect();
   let moved = 0;
