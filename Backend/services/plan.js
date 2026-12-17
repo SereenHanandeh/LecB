@@ -1,6 +1,5 @@
 const pool = require("../models/db");
 
-
 const { getActiveRoomNumbers } = require("./room.js");
 
 function formatPlanDate(value) {
@@ -16,7 +15,11 @@ function formatPlanDate(value) {
 }
 
 // "20/11/2026 دبلوم" ثم "20/11/2026 دبلوم 2" ثم "... 3"
-async function buildUniquePlanName(dateFrom, dateTo, category) {
+async function buildUniquePlanName(dateFrom,
+  dateTo,
+  category,
+  semesterId,
+  db = pool) {
   const from = formatPlanDate(dateFrom);
   const to = formatPlanDate(dateTo);
 
@@ -24,10 +27,15 @@ async function buildUniquePlanName(dateFrom, dateTo, category) {
   const base = `${dateLabel} ${category}`;
 
   // نعدّ كل الخطط بما فيها المحذوفة، حتى لا يتكرر الاسم عند الاسترجاع
-  const { rows } = await pool.query(
-    `SELECT name FROM plans WHERE name LIKE $1`,
-    [`${base}%`],
-  );
+const { rows } = await db.query(
+  `
+  SELECT name
+  FROM plans
+  WHERE name LIKE $1
+    AND semester_id = $2
+  `,
+  [`${base}%`, semesterId]
+);
 
   const escaped = base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const re = new RegExp(`^${escaped}(?: (\\d+))?$`);
@@ -45,17 +53,80 @@ async function buildUniquePlanName(dateFrom, dateTo, category) {
 // إنشاء خطة جديدة
 // =====================================================
 
-async function createPlanRow({ name, excelBatchId, dateFrom, dateTo, category, roomConfig = null }) {
-  const finalName = await buildUniquePlanName(dateFrom, dateTo, category);
+async function createPlanRow({
+  name,
+  excelBatchId,
+  dateFrom,
+  dateTo,
+  category,
+  roomConfig = null,
+}) {
+  const client = await pool.connect();
 
-  const result = await pool.query(
-    `INSERT INTO plans (name, excel_batch_id, date_from, date_to, category, room_config)
-     VALUES ($1, $2, $3, $4, $5, $6::jsonb)
-     RETURNING *`,
-    [finalName, excelBatchId, dateFrom, dateTo, category, roomConfig ? JSON.stringify(roomConfig) : null],
-  );
+  try {
+    await client.query("BEGIN");
 
-  return result.rows[0];
+    await client.query(`
+      LOCK TABLE semesters
+      IN SHARE MODE
+    `);
+
+    const semesterResult = await client.query(`
+      SELECT id
+      FROM semesters
+      WHERE is_active = TRUE
+    `);
+
+    if (!semesterResult.rows.length) {
+      throw new Error("لا يوجد فصل دراسي نشط");
+    }
+
+    const semesterId = semesterResult.rows[0].id;
+
+    const finalName = await buildUniquePlanName(
+      dateFrom,
+      dateTo,
+      category,
+      semesterId,
+      client,
+    );
+
+    const result = await client.query(
+      `
+      INSERT INTO plans (
+        name,
+        excel_batch_id,
+        date_from,
+        date_to,
+        category,
+        room_config,
+        semester_id
+      )
+      VALUES (
+        $1, $2, $3, $4, $5, $6::jsonb, $7
+      )
+      RETURNING *
+      `,
+      [
+        finalName,
+        excelBatchId,
+        dateFrom,
+        dateTo,
+        category,
+        roomConfig ? JSON.stringify(roomConfig) : null,
+        semesterId,
+      ],
+    );
+
+    await client.query("COMMIT");
+
+    return result.rows[0];
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 // =====================================================
@@ -79,7 +150,7 @@ async function saveDutyPool(planId, supervisorIds = []) {
       continue;
     }
 
-      await pool.query(
+    await pool.query(
       `
       INSERT INTO duty_pool (plan_window_id, supervisor_id)
       SELECT $1, s.id
@@ -375,7 +446,6 @@ async function saveAffinities(planId, items = []) {
   return saved;
 }
 
-
 const normalizeRoomDate = (value) => {
   const m = String(value ?? "")
     .trim()
@@ -441,7 +511,7 @@ async function saveRoomAssignments(planId, items = []) {
         .replace(/\s+/g, " ");
 
       const insertResult = await pool.query(
-  `
+        `
   INSERT INTO room_assignments
     (plan_id, professor_id, name, room_number, date, period_label, pinned)
   VALUES ($1, $2, $3, $4, $5, $6, $7)
@@ -452,16 +522,16 @@ async function saveRoomAssignments(planId, items = []) {
     pinned = EXCLUDED.pinned
   RETURNING *
   `,
-  [
-    planId,
-    professorId,
-    canonicalName,
-    roomNumber,
-    assignmentDate,
-    periodLabel,
-    item.pinned === true,
-  ],
-);
+        [
+          planId,
+          professorId,
+          canonicalName,
+          roomNumber,
+          assignmentDate,
+          periodLabel,
+          item.pinned === true,
+        ],
+      );
 
       saved.push(insertResult.rows[0]);
     } catch (error) {
@@ -472,7 +542,6 @@ async function saveRoomAssignments(planId, items = []) {
   console.log(`🏠 Room assignments saved: ${saved.length}/${items.length}`);
   return saved;
 }
-
 
 async function getRoomAssignments(planId) {
   const result = await pool.query(
@@ -542,7 +611,9 @@ async function saveAutoRoomAssignments(planId, assignments = []) {
     }
   }
 
-  console.log(`🏠 Auto room assignments saved: ${saved}/${assignments.length} (failed: ${failed})`);
+  console.log(
+    `🏠 Auto room assignments saved: ${saved}/${assignments.length} (failed: ${failed})`,
+  );
 }
 async function replaceRoomAssignments(planId, inputRows = []) {
   if (!Array.isArray(inputRows) || !inputRows.length) return;
@@ -564,7 +635,9 @@ async function replaceRoomAssignments(planId, inputRows = []) {
 
   try {
     await client.query("BEGIN");
-    await client.query(`DELETE FROM room_assignments WHERE plan_id = $1`, [planId]);
+    await client.query(`DELETE FROM room_assignments WHERE plan_id = $1`, [
+      planId,
+    ]);
 
     let saved = 0;
     let failed = 0;
@@ -579,17 +652,30 @@ async function replaceRoomAssignments(planId, inputRows = []) {
           ON CONFLICT (plan_id, professor_id, date, period_label)
           DO UPDATE SET room_number = EXCLUDED.room_number, pinned = EXCLUDED.pinned
           `,
-          [planId, r.professor_id, r.name ?? "", r.room_number, r.date, r.period_label, r.pinned === true],
+          [
+            planId,
+            r.professor_id,
+            r.name ?? "",
+            r.room_number,
+            r.date,
+            r.period_label,
+            r.pinned === true,
+          ],
         );
         saved++;
       } catch (error) {
         failed++;
-        console.error(`❌ Failed to insert room row (room "${r.room_number}"):`, error.message);
+        console.error(
+          `❌ Failed to insert room row (room "${r.room_number}"):`,
+          error.message,
+        );
       }
     }
 
     await client.query("COMMIT");
-    console.log(`🏠 Room assignments replaced: ${saved}/${uniqueRows.length} (failed: ${failed})`);
+    console.log(
+      `🏠 Room assignments replaced: ${saved}/${uniqueRows.length} (failed: ${failed})`,
+    );
   } catch (error) {
     await client.query("ROLLBACK");
     throw error;
@@ -631,19 +717,25 @@ async function updatePlanStatusRow(planId, status) {
 // Plan Context
 // =====================================================
 
-async function getPlanContext(planId) {
+async function getPlanContext(planId, db = pool) {
   // ---------------------------------------------------
   // 1. الخطة
   // ---------------------------------------------------
 
-  const planResult = await pool.query(
-    `
-    SELECT *
-    FROM plans
-    WHERE id = $1
-    `,
-    [planId],
-  );
+  const planResult = await db.query(
+  `
+  SELECT
+    p.*,
+    s.name AS semester_name,
+    s.code AS semester_code,
+    s.is_active AS semester_is_active
+  FROM plans p
+  JOIN semesters s
+    ON s.id = p.semester_id
+  WHERE p.id = $1
+  `,
+  [planId],
+);
 
   if (planResult.rowCount === 0) {
     throw new Error(`Plan ${planId} not found`);
@@ -654,7 +746,7 @@ async function getPlanContext(planId) {
   // ---------------------------------------------------
   // 2. Session Groups
   // ---------------------------------------------------
-  const sessionsResult = await pool.query(
+  const sessionsResult = await db.query(
     `
   SELECT
     sg.*,
@@ -677,7 +769,7 @@ async function getPlanContext(planId) {
   // 3. Supervisors
   // ---------------------------------------------------
 
-  const supervisorsResult = await pool.query(
+  const supervisorsResult = await db.query(
     `
     SELECT *
     FROM supervisors
@@ -690,7 +782,7 @@ async function getPlanContext(planId) {
   // 4. Duty Pool
   // ---------------------------------------------------
 
-  const dutyPoolResult = await pool.query(
+  const dutyPoolResult = await db.query(
     `
     SELECT
       dp.supervisor_id,
@@ -709,7 +801,7 @@ async function getPlanContext(planId) {
   // 5. Preassignments
   // ---------------------------------------------------
 
-  const preResult = await pool.query(
+  const preResult = await db.query(
     `
     SELECT
       pa.*,
@@ -726,7 +818,7 @@ async function getPlanContext(planId) {
   // 7. Locks
   // ---------------------------------------------------
 
-  const locksResult = await pool.query(
+  const locksResult = await db.query(
     `
     SELECT
       al.*,
@@ -743,7 +835,7 @@ async function getPlanContext(planId) {
   // 8. Affinities
   // ---------------------------------------------------
 
-  const affResult = await pool.query(
+  const affResult = await db.query(
     `
   SELECT
     a.id,
@@ -769,7 +861,7 @@ async function getPlanContext(planId) {
   // 9. Room Assignments
   // ---------------------------------------------------
 
-  const roomsResult = await pool.query(
+  const roomsResult = await db.query(
     `
    SELECT
     ra.id,
@@ -807,11 +899,31 @@ async function getPlanContext(planId) {
 // Fetch Plan
 // =====================================================
 
-async function fetchPlan(planId) {
-  // جلب Context الخطة
-  const ctx = await getPlanContext(planId);
+async function fetchPlan(
+  planId,
+  db = pool,
+  { ignoreSnapshot = false } = {}
+) {
+  if (!ignoreSnapshot) {
+    const snapshot = await db.query(
+      `
+      SELECT ps.payload
+      FROM plan_snapshots ps
+      JOIN semesters s
+        ON s.id = ps.semester_id
+      WHERE ps.plan_id = $1
+        AND s.is_active = FALSE
+      `,
+      [planId]
+    );
 
-  const assignmentsResult = await pool.query(
+    if (snapshot.rowCount > 0) {
+      return snapshot.rows[0].payload;
+    }
+  }
+
+  const ctx = await getPlanContext(planId, db);
+  const assignmentsResult = await db.query(
     `
     SELECT
       a.id,
@@ -933,7 +1045,7 @@ async function clearAssignments(planId) {
 
 async function moveAssignmentSvc(
   planId,
-  { fromSupervisorId, toSupervisorId, sessionGroupId ,force = false},
+  { fromSupervisorId, toSupervisorId, sessionGroupId, force = false },
 ) {
   const groupId = Number(sessionGroupId);
   const fromId = Number(fromSupervisorId);
@@ -998,15 +1110,15 @@ async function moveAssignmentSvc(
     [planId, professorId],
   );
 
- if (affinityResult.rowCount > 0) {
-  const affinitySupervisorId = Number(affinityResult.rows[0].supervisor_id);
+  if (affinityResult.rowCount > 0) {
+    const affinitySupervisorId = Number(affinityResult.rows[0].supervisor_id);
 
-  if (affinitySupervisorId !== toId && !force) {
-    throw new Error(
-      `Professor is assigned to supervisor ${affinitySupervisorId} by affinity`,
-    );
+    if (affinitySupervisorId !== toId && !force) {
+      throw new Error(
+        `Professor is assigned to supervisor ${affinitySupervisorId} by affinity`,
+      );
+    }
   }
-}
 
   // =====================================================
   // 4️⃣ التأكد من الـ Assignment الحالي
@@ -1139,9 +1251,9 @@ async function planStats(planId) {
 // =====================================================
 // جلب جميع الخطط السابقة
 // =====================================================
-
-async function getAllPlans() {
-  const result = await pool.query(`
+async function getAllPlans(semesterId = null) {
+  const result = await pool.query(
+    `
     SELECT
       p.id,
       p.name,
@@ -1151,9 +1263,8 @@ async function getAllPlans() {
       p.category,
       p.status,
       p.created_at,
+      p.semester_id,
 
-      -- عدد المشرفين المختارين للخطة (بدون تكرار)
-      -- وإن كان duty_pool فارغًا نعدّ المشرفين المستخدمين فعلًا في التعيينات
       COALESCE(
         NULLIF(
           (
@@ -1170,7 +1281,6 @@ async function getAllPlans() {
         )
       ) AS supervisor_count,
 
-      -- عدد التعيينات الموجودة بالخطة
       (
         SELECT COUNT(*)
         FROM assignments a
@@ -1178,26 +1288,29 @@ async function getAllPlans() {
       ) AS assignment_count
 
     FROM plans p
+
     WHERE p.deleted_at IS NULL
+
+      AND p.semester_id = COALESCE(
+        $1::int,
+        (
+          SELECT id
+          FROM semesters
+          WHERE is_active = TRUE
+        )
+      )
 
     ORDER BY
       p.created_at DESC,
       p.id DESC
-  `);
+    `,
+    [semesterId],
+  );
 
   return result.rows;
 }
 
 async function saveAssignments(planId, assignments = []) {
-  console.log("========================================");
-  console.log("💾 SAVE ASSIGNMENTS DEBUG");
-  console.log("🆔 planId:", planId);
-  console.log("📦 assignments type:", typeof assignments);
-  console.log("📦 assignments isArray:", Array.isArray(assignments));
-  console.log("📦 assignments length:", assignments.length);
-  console.log("📦 first assignment:", assignments[0]);
-  console.log("========================================");
-
   await clearAssignments(planId);
 
   for (const assignment of assignments) {
@@ -1251,22 +1364,52 @@ async function deletePlanSvc(planId) {
   return rows[0];
 }
 
-async function getDeletedPlansSvc() {
-  const result = await pool.query(`
+async function getDeletedPlansSvc(semesterId = null) {
+  const result = await pool.query(
+    `
     SELECT
-      p.id, p.name, p.excel_batch_id, p.date_from, p.date_to,
-      p.category, p.status, p.created_at, p.deleted_at,
+      p.id,
+      p.name,
+      p.excel_batch_id,
+      p.date_from,
+      p.date_to,
+      p.category,
+      p.status,
+      p.created_at,
+      p.deleted_at,
+      p.semester_id,
+
       (
         SELECT COUNT(DISTINCT a.supervisor_id)
-        FROM assignments a WHERE a.plan_id = p.id
+        FROM assignments a
+        WHERE a.plan_id = p.id
       ) AS supervisor_count,
+
       (
-        SELECT COUNT(*) FROM assignments a WHERE a.plan_id = p.id
+        SELECT COUNT(*)
+        FROM assignments a
+        WHERE a.plan_id = p.id
       ) AS assignment_count
+
     FROM plans p
+
     WHERE p.deleted_at IS NOT NULL
-    ORDER BY p.deleted_at DESC, p.id DESC
-  `);
+
+      AND p.semester_id = COALESCE(
+        $1::int,
+        (
+          SELECT id
+          FROM semesters
+          WHERE is_active = TRUE
+        )
+      )
+
+    ORDER BY
+      p.deleted_at DESC,
+      p.id DESC
+    `,
+    [semesterId],
+  );
 
   return result.rows;
 }
@@ -1291,8 +1434,31 @@ async function restorePlanSvc(planId) {
 // =====================================================
 // إحصائيات المشرفين في جميع الخطط المقبولة
 // =====================================================
-async function getAcceptedSupervisorStatsSvc() {
-  const { rows } = await pool.query(`
+async function getAcceptedSupervisorStatsSvc(
+  semesterId = null,
+  db = pool,
+  { ignoreSnapshot = false } = {}
+) {
+
+  if (semesterId !== null && !ignoreSnapshot) {
+  const snapshot = await db.query(
+    `
+    SELECT ss.supervisor_stats
+    FROM semester_snapshots ss
+    JOIN semesters s
+      ON s.id = ss.semester_id
+    WHERE ss.semester_id = $1
+      AND s.is_active = FALSE
+    `,
+    [semesterId]
+  );
+
+  if (snapshot.rowCount > 0) {
+    return snapshot.rows[0].supervisor_stats;
+  }
+}
+    const { rows } = await db.query(
+    `
     WITH per_plan AS (
       SELECT
         a.supervisor_id,
@@ -1300,36 +1466,74 @@ async function getAcceptedSupervisorStatsSvc() {
         p.date_from,
         p.date_to,
         p.category,
-        COUNT(DISTINCT (sg.date, sg.period_label)) AS periods,
+
+        COUNT(
+          DISTINCT (sg.date, sg.period_label)
+        ) AS periods,
+
         COUNT(a.id) AS assignments
+
       FROM assignments a
-      JOIN plans p ON p.id = a.plan_id
-      JOIN session_groups sg ON sg.id = a.session_group_id
-            WHERE p.status = 'accepted' AND p.deleted_at IS NULL
-      GROUP BY a.supervisor_id, a.plan_id, p.date_from, p.date_to, p.category
+
+      JOIN plans p
+        ON p.id = a.plan_id
+
+      JOIN session_groups sg
+        ON sg.id = a.session_group_id
+
+      WHERE p.status = 'accepted'
+        AND p.deleted_at IS NULL
+
+        AND p.semester_id = COALESCE(
+          $1::int,
+          (
+            SELECT id
+            FROM semesters
+            WHERE is_active = TRUE
+          )
+        )
+
+      GROUP BY
+        a.supervisor_id,
+        a.plan_id,
+        p.date_from,
+        p.date_to,
+        p.category
     )
+
     SELECT
-      s.id   AS supervisor_id,
+      s.id AS supervisor_id,
       s.name AS supervisor_name,
-      SUM(pp.periods)::int     AS total_periods,
+
+      SUM(pp.periods)::int AS total_periods,
+
       SUM(pp.assignments)::int AS total_assignments,
-      COUNT(*)::int            AS accepted_plans,
+
+      COUNT(*)::int AS accepted_plans,
+
       json_agg(
         json_build_object(
-          'plan_id',     pp.plan_id,
-          'date_from',   pp.date_from,
-          'date_to',     pp.date_to,
-          'category',    pp.category,
-          'periods',     pp.periods,
+          'plan_id', pp.plan_id,
+          'date_from', pp.date_from,
+          'date_to', pp.date_to,
+          'category', pp.category,
+          'periods', pp.periods,
           'assignments', pp.assignments
         )
         ORDER BY pp.date_from
       ) AS plans
+
     FROM per_plan pp
-    JOIN supervisors s ON s.id = pp.supervisor_id
+
+    JOIN supervisors s
+      ON s.id = pp.supervisor_id
+
     GROUP BY s.id, s.name
+
     ORDER BY total_periods DESC, s.name
-  `);
+    `,
+    [semesterId],
+  );
 
   return rows;
 }
@@ -1374,7 +1578,11 @@ async function deleteAssignmentsSvc(planId, sessionGroupIds = []) {
 // Move Assignments To Another Plan (Bulk)
 // =====================================================
 
-async function moveAssignmentsToPlanSvc(fromPlanId, targetPlanId, sessionGroupIds = []) {
+async function moveAssignmentsToPlanSvc(
+  fromPlanId,
+  targetPlanId,
+  sessionGroupIds = [],
+) {
   const ids = sessionGroupIds.map(Number).filter(Number.isInteger);
 
   if (!ids.length) {
@@ -1388,15 +1596,15 @@ async function moveAssignmentsToPlanSvc(fromPlanId, targetPlanId, sessionGroupId
   }
 
   const targetCheck = await pool.query(
-  `SELECT id FROM plans WHERE id = $1 AND status = 'accepted' AND deleted_at IS NULL`,
-  [targetPlanId],
-);
+    `SELECT id FROM plans WHERE id = $1 AND status = 'accepted' AND deleted_at IS NULL`,
+    [targetPlanId],
+  );
 
-if (!targetCheck.rowCount) {
-  const err = new Error("الخطة الهدف غير موجودة أو غير مقبولة.");
-  err.status = 404;
-  throw err;
-}
+  if (!targetCheck.rowCount) {
+    const err = new Error("الخطة الهدف غير موجودة أو غير مقبولة.");
+    err.status = 404;
+    throw err;
+  }
 
   const client = await pool.connect();
   let moved = 0;
@@ -1404,6 +1612,50 @@ if (!targetCheck.rowCount) {
 
   try {
     await client.query("BEGIN");
+
+    await client.query(`
+  LOCK TABLE semesters IN SHARE MODE
+`);
+
+    const semesterCheck = await client.query(
+      `
+  SELECT
+    source.semester_id AS source_semester,
+    target.semester_id AS target_semester,
+    s.is_active
+
+  FROM plans source
+
+  JOIN plans target
+    ON target.id = $2
+
+  JOIN semesters s
+    ON s.id = source.semester_id
+
+  WHERE source.id = $1
+    AND source.deleted_at IS NULL
+    AND target.deleted_at IS NULL
+    AND target.status = 'accepted'
+
+  FOR UPDATE OF source, target
+  `,
+      [fromPlanId, targetPlanId],
+    );
+
+    const semester = semesterCheck.rows[0];
+
+    if (
+      !semester ||
+      !semester.is_active ||
+      semester.source_semester !== semester.target_semester
+    ) {
+      const error = new Error(
+        "لا يمكن نقل التعيينات بين فصلين مختلفين أو تعديل فصل مؤرشف",
+      );
+
+      error.status = 409;
+      throw error;
+    }
 
     for (const sessionGroupId of ids) {
       const current = await client.query(
@@ -1462,7 +1714,6 @@ if (!targetCheck.rowCount) {
   return { moved, skipped };
 }
 
-
 // =====================================================
 // Update Session Group fields (Edit all columns)
 // =====================================================
@@ -1504,9 +1755,9 @@ async function updateSessionGroupSvc(planId, sessionGroupId, fields = {}) {
     await client.query("BEGIN");
 
     // 1) التأكد أن الجلسة تتبع ملف الخطة
-   // 1) التأكد أن الجلسة تتبع الخطة (عبر التوزيعات أو عبر ملف الإكسل)
-const sgRes = await client.query(
-  `
+    // 1) التأكد أن الجلسة تتبع الخطة (عبر التوزيعات أو عبر ملف الإكسل)
+    const sgRes = await client.query(
+      `
   SELECT sg.*, to_char(sg.date, 'YYYY-MM-DD') AS date_str
   FROM session_groups sg
   WHERE sg.id = $2
@@ -1522,8 +1773,8 @@ const sgRes = await client.query(
     )
   FOR UPDATE OF sg
   `,
-  [planId, sessionGroupId],
-);
+      [planId, sessionGroupId],
+    );
 
     if (!sgRes.rowCount) {
       throw badRequest("Session group not found in this plan", 404);
@@ -1573,7 +1824,8 @@ const sgRes = await client.query(
       }
 
       if ("professor_name" in fields) {
-        if (!fields.professor_name) throw badRequest("professor_name cannot be empty");
+        if (!fields.professor_name)
+          throw badRequest("professor_name cannot be empty");
 
         const dup = await client.query(
           `
@@ -1594,14 +1846,14 @@ const sgRes = await client.query(
         ]);
 
         // الاسم المخزّن في الجداول الأخرى
-        await client.query(`UPDATE affinities SET name = $1 WHERE professor_id = $2`, [
-          fields.professor_name,
-          old.professor_id,
-        ]);
-        await client.query(`UPDATE room_assignments SET name = $1 WHERE professor_id = $2`, [
-          fields.professor_name,
-          old.professor_id,
-        ]);
+        await client.query(
+          `UPDATE affinities SET name = $1 WHERE professor_id = $2`,
+          [fields.professor_name, old.professor_id],
+        );
+        await client.query(
+          `UPDATE room_assignments SET name = $1 WHERE professor_id = $2`,
+          [fields.professor_name, old.professor_id],
+        );
       }
 
       if ("phone" in fields) {
@@ -1619,7 +1871,8 @@ const sgRes = await client.query(
 
     if (old.professor_id != null && (dateChanged || periodChanged)) {
       const newDate = "date" in fields ? fields.date : old.date_str;
-      const newPeriod = "period_label" in fields ? fields.period_label : old.period_label;
+      const newPeriod =
+        "period_label" in fields ? fields.period_label : old.period_label;
 
       // إن بقي للأستاذ جلسة أخرى بنفس الفترة القديمة، تبقى القاعة هناك
       const others = await client.query(
@@ -1629,7 +1882,13 @@ const sgRes = await client.query(
           AND date = $4::date AND period_label = $5
         LIMIT 1
         `,
-        [old.excel_batch_id, old.professor_id, sessionGroupId, old.date_str, old.period_label],
+        [
+          old.excel_batch_id,
+          old.professor_id,
+          sessionGroupId,
+          old.date_str,
+          old.period_label,
+        ],
       );
 
       if (!others.rowCount) {
@@ -1645,7 +1904,14 @@ const sgRes = await client.query(
                 AND x.date = $4::date AND x.period_label = $5
             )
           `,
-          [planId, old.professor_id, old.date_str, newDate, newPeriod, old.period_label],
+          [
+            planId,
+            old.professor_id,
+            old.date_str,
+            newDate,
+            newPeriod,
+            old.period_label,
+          ],
         );
 
         // صف قديم بقي بسبب وجود قاعة أصلًا في الفترة الجديدة
@@ -1662,9 +1928,10 @@ const sgRes = await client.query(
 
     await client.query("COMMIT");
 
-    const updated = await pool.query(`SELECT * FROM session_groups WHERE id = $1`, [
-      sessionGroupId,
-    ]);
+    const updated = await pool.query(
+      `SELECT * FROM session_groups WHERE id = $1`,
+      [sessionGroupId],
+    );
 
     return updated.rows[0];
   } catch (error) {
@@ -1683,7 +1950,7 @@ const sgRes = await client.query(
 
 module.exports = {
   createPlanRow,
-updateSessionGroupSvc,
+  updateSessionGroupSvc,
   saveDutyPool,
   getDutyPool,
 
@@ -1706,15 +1973,15 @@ updateSessionGroupSvc,
   getRoomAssignments,
   planStats,
   getAllPlans,
-  replaceRoomAssignments, 
+  replaceRoomAssignments,
 
   saveAutoRoomAssignments,
   deletePlanSvc,
   getAcceptedSupervisorStatsSvc,
 
-   deleteAssignmentsSvc,
+  deleteAssignmentsSvc,
   moveAssignmentsToPlanSvc,
 
-    getDeletedPlansSvc,
+  getDeletedPlansSvc,
   restorePlanSvc,
 };

@@ -14,6 +14,7 @@ const planRouter = require("./routes/plan.js");
 const supervisorRouter = require("./routes/supervisor.js");
 const roomsRouter = require("./routes/room.js");
 const supervisorInitialStatsRouter = require("./routes/supervisorInitialStats.js");
+const semesterRouter = require("./routes/semester.js");
 
 
 const app = express();
@@ -77,6 +78,8 @@ app.use("/plan", planRouter);
 app.use("/supervisor-initial-stats", supervisorInitialStatsRouter);
 
 app.use("/supervisors", supervisorRouter);
+
+app.use("/semesters", semesterRouter);
 
 // =====================================================
 // Health Check

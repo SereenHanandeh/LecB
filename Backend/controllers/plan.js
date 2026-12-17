@@ -44,10 +44,28 @@ console.log(
 function handleError(res, err, message = "Internal server error") {
   console.error(`❌ ${message}:`, err);
 
-  return res.status(500).json({
-    success: false,
-    error: err.message || message,
-  });
+ return res.status(err.status || 500).json({
+  success: false,
+  error: err.message || message,
+});
+}
+
+function getSemesterId(req) {
+  const value = req.query.semesterId;
+
+  if (value === undefined) {
+    return null;
+  }
+
+  const id = Number(value);
+
+  if (!Number.isInteger(id) || id <= 0) {
+    const error = new Error("معرف الفصل غير صالح");
+    error.status = 400;
+    throw error;
+  }
+
+  return id;
 }
 
 // Create Plan
@@ -443,7 +461,9 @@ async function getPlan(req, res) {
 
 async function getPlans(req, res) {
   try {
-    const plans = await getAllPlans();
+    const semesterId = getSemesterId(req);
+
+    const plans = await getAllPlans(semesterId);
 
     return res.json({
       success: true,
@@ -451,7 +471,11 @@ async function getPlans(req, res) {
       data: plans,
     });
   } catch (err) {
-    return handleError(res, err, "Error fetching plans");
+    return handleError(
+      res,
+      err,
+      "Error fetching plans"
+    );
   }
 }
 
@@ -768,28 +792,23 @@ async function deletePlan(req, res) {
 
 async function getAcceptedSupervisorStats(req, res) {
   try {
-    const stats = await getAcceptedSupervisorStatsSvc();
+    const semesterId = getSemesterId(req);
+
+    const stats =
+      await getAcceptedSupervisorStatsSvc(
+        semesterId
+      );
 
     return res.json({
       success: true,
       data: stats,
     });
-  } catch (error) {
-    console.error("====================================");
-    console.error("GET ACCEPTED SUPERVISOR STATS ERROR");
-    console.error("message:", error.message);
-    console.error("code:", error.code);
-    console.error("detail:", error.detail);
-    console.error("hint:", error.hint);
-    console.error("where:", error.where);
-    console.error("stack:", error.stack);
-    console.error("====================================");
-
-    return res.status(500).json({
-      success: false,
-      error: "تعذر تحميل إحصائيات المشرفين.",
-      debug: error.message,
-    });
+  } catch (err) {
+    return handleError(
+      res,
+      err,
+      "Error fetching supervisor statistics"
+    );
   }
 }
 
@@ -957,37 +976,112 @@ async function updateSessionGroup(req, res) {
 
 async function getAssignmentsReport(req, res) {
   try {
-    const { rows } = await pool.query(`
+    const semesterId = getSemesterId(req);
+
+    if (semesterId !== null) {
+  const snapshot = await pool.query(
+    `
+    SELECT ss.assignments_report
+    FROM semester_snapshots ss
+    JOIN semesters s
+      ON s.id = ss.semester_id
+    WHERE ss.semester_id = $1
+      AND s.is_active = FALSE
+    `,
+    [semesterId]
+  );
+
+  if (snapshot.rowCount > 0) {
+    return res.json({
+      success: true,
+      data: snapshot.rows[0].assignments_report,
+    });
+  }
+}
+
+    const { rows } = await pool.query(
+      `
       SELECT
         a.plan_id,
         p.status AS plan_status,
-         p.category AS category,
-        to_char(sg.date, 'YYYY-MM-DD') AS date,
+        p.category AS category,
+        p.semester_id,
+
+        to_char(
+          sg.date,
+          'YYYY-MM-DD'
+        ) AS date,
+
         sg.period_label,
         sg.time_from,
         sg.time_to,
-        s.id   AS supervisor_id,
-        s.name AS supervisor_name
-      FROM assignments a
-      JOIN plans p          ON p.id  = a.plan_id
-      JOIN session_groups sg ON sg.id = a.session_group_id
-      JOIN supervisors s    ON s.id  = a.supervisor_id
-            WHERE p.status = 'accepted' AND p.deleted_at IS NULL
-      ORDER BY sg.date, sg.time_from, sg.period_label, s.name
-    `);
 
-    return res.json({ success: true, data: rows });
+        s.id AS supervisor_id,
+        s.name AS supervisor_name
+
+      FROM assignments a
+
+      JOIN plans p
+        ON p.id = a.plan_id
+
+      JOIN session_groups sg
+        ON sg.id = a.session_group_id
+
+      JOIN supervisors s
+        ON s.id = a.supervisor_id
+
+      WHERE p.status = 'accepted'
+        AND p.deleted_at IS NULL
+
+        AND p.semester_id = COALESCE(
+          $1::int,
+          (
+            SELECT id
+            FROM semesters
+            WHERE is_active = TRUE
+          )
+        )
+
+      ORDER BY
+        sg.date,
+        sg.time_from,
+        sg.period_label,
+        s.name
+      `,
+      [semesterId]
+    );
+
+    return res.json({
+      success: true,
+      data: rows,
+    });
   } catch (err) {
-    return handleError(res, err, "Error fetching assignments report");
+    return handleError(
+      res,
+      err,
+      "Error fetching assignments report"
+    );
   }
 }
 
 async function getDeletedPlans(req, res) {
   try {
-    const plans = await getDeletedPlansSvc();
-    return res.json({ success: true, data: plans });
+    const semesterId = getSemesterId(req);
+
+    const plans = await getDeletedPlansSvc(
+      semesterId
+    );
+
+    return res.json({
+      success: true,
+      data: plans,
+    });
   } catch (err) {
-    return handleError(res, err, "Error fetching deleted plans");
+    return handleError(
+      res,
+      err,
+      "Error fetching deleted plans"
+    );
   }
 }
 
@@ -1013,6 +1107,8 @@ async function restorePlan(req, res) {
     return handleError(res, err, "Error restoring plan");
   }
 }
+
+
 // =====================================================
 // Exports
 // =====================================================
